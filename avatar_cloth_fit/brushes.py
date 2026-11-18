@@ -68,8 +68,15 @@ class Topology:
         self.edge_of = edge[order]
         self.col = col[order].tolist()
         self.starts = np.r_[0, np.cumsum(np.bincount(row, minlength=self.count))].tolist()
-        self.labels = connected_labels(np.stack((self.a, self.b), axis=1), self.count) if len(self.welds)             else self.islands
+        self.labels = (connected_labels(np.stack((self.a, self.b), axis=1), self.count) if len(self.welds)
+                       else self.islands)
         self.triangle_list = self.triangles.tolist()
+        # Open-edge vertices (hems, cuffs, the rim of a seam split on import):
+        # sides used by a single triangle. Welded rims are open edges too.
+        sides = np.sort(self.triangles[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), axis=1)
+        unique, counts = np.unique(sides, axis=0, return_counts=True) if len(sides) else (sides, np.zeros(0))
+        self.boundary = np.zeros(self.count, dtype=bool)
+        self.boundary[unique[counts == 1].ravel()] = True
 
     def lengths(self, xyz):
         """Path lengths in CSR order (Python list for the Dijkstra loop)."""
@@ -411,6 +418,19 @@ class Layers:
                         break
         return self.layered[members]
 
+    def hold(self, positions, vertices):
+        """Lift layered ``vertices`` (in place) that sank below their stroke-start offset above the fabric beneath."""
+        vertices = vertices[self.lookup(vertices)]
+        if not len(vertices):
+            return 0
+        corners = self.triangles[self.face[vertices]]
+        under = np.einsum('nk,nkj->nj', self.bary[vertices], positions[corners])
+        normal = self.normal[vertices]
+        sink = self.offset[vertices] - np.einsum('ij,ij->i', positions[vertices] - under, normal)
+        lift = sink > 0.
+        positions[vertices[lift]] += normal[lift] * sink[lift, None]
+        return int(lift.sum())
+
     def follow(self, positions, vertices, amount, mode, thickness):
         """Move layered ``vertices`` (in place) toward their offset above the current layer beneath."""
         if not len(vertices):
@@ -427,17 +447,9 @@ class Layers:
 
 
 # ------------------------------------------------------------------ Relax
-def matched_reference(reference, xyz, weight):
-    """The reference, linearly stretched to the current size of the brush area.
-
-    A weighted affine fit from reference to current positions over the whole
-    brush area captures deliberate resizing (also anisotropic, such as a wider
-    but not longer sleeve), while lumps smaller than the brush barely affect
-    it. Directions the area does not determine (its normal, for a flat patch)
-    fall back to the best rotation.
-    """
+def _linear_fit(reference, xyz, members, weight):
+    """Weighted affine map (linear part) from reference to current positions of ``members``."""
     from .quality import closest_rotations
-    members = np.flatnonzero(weight > 0.)
     w = weight[members] / weight[members].sum()
     r = reference[members] - w @ reference[members]
     c = xyz[members] - w @ xyz[members]
@@ -447,8 +459,33 @@ def matched_reference(reference, xyz, weight):
     values, vectors = np.linalg.eigh(spread)
     known = values > 1e-3 * max(float(values[-1]), 1e-300)
     fitted, unknown = vectors[:, known], vectors[:, ~known]
-    linear = cross @ fitted @ np.diag(1. / values[known]) @ fitted.T + rotation @ unknown @ unknown.T
-    return reference @ linear.T
+    return cross @ fitted @ np.diag(1. / values[known]) @ fitted.T + rotation @ unknown @ unknown.T
+
+
+PART_MIN = 12  # a separate piece needs this many brushed vertices for its own fit
+
+
+def matched_reference(reference, xyz, weight, labels=None):
+    """The reference, linearly stretched to the current size of the brush area.
+
+    A weighted affine fit from reference to current positions over the whole
+    brush area captures deliberate resizing (also anisotropic, such as a wider
+    but not longer sleeve), while lumps smaller than the brush barely affect
+    it. Directions the area does not determine (its normal, for a flat patch)
+    fall back to the best rotation. With ``labels`` every separate piece in
+    the brush (a strap over the pants, a pocket) gets its own fit when it has
+    enough brushed vertices: one shared fit is a compromise that suits neither
+    piece when only one of them was resized or moved.
+    """
+    members = np.flatnonzero(weight > 0.)
+    rest = reference @ _linear_fit(reference, xyz, members, weight).T
+    if labels is not None:
+        parts = labels[members]
+        for part in np.unique(parts):
+            own = members[parts == part]
+            if PART_MIN <= len(own) < len(members):
+                rest[own] = reference[own] @ _linear_fit(reference, xyz, own, weight).T
+    return rest
 
 
 RELAX_ITERATIONS = 12
@@ -483,17 +520,113 @@ def smooth_field(values, topology, region, free, rates):
     return out
 
 
-def relax(topology, xyz, weight, freedom, reference=None, iterations=RELAX_ITERATIONS):
+def smooth_implicit(values, topology, xyz, region, free, length, data=None, iterations=40, tolerance=2e-3):
+    """Thin-plate smoothing of per-vertex ``values`` (n, k) over a physical ``length``.
+
+    Minimizes sum_free m_i d_i |x_i - v_i|^2 + length^4 sum_region |(L x)_i|^2 / m_i
+    with the cotangent Laplacian L of the edges touching ``region`` (welds
+    included), lumped vertex areas m_i and optional data weights ``d``.
+    Vertices that are not ``free`` (and the ring outside the region) keep
+    their values. The result does not depend on mesh density (a fixed number
+    of neighbor-averaging steps reaches only a few edges), and unlike
+    membrane smoothing its cutoff is sharp: bumps narrower than about six
+    ``length`` go while wider shapes stay, and curved fabric (a breast, a
+    sleeve) barely shrinks: a 6 cm curvature radius keeps 99% of its size
+    at a 1.2 cm length, where membrane smoothing loses 30%.
+    """
+    from .assisted import _conjugate_gradient
+    values = np.asarray(values, dtype=np.float64)
+    out = values.copy()
+    a, b, w = topology.stiffness(xyz, region)
+    if not len(a):
+        return out
+    count = len(values)
+    tri = topology.triangles[region[topology.triangles].any(axis=1)]
+    mass = np.zeros(count)
+    if len(tri):
+        corners = xyz[tri]
+        area = .5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+        mass = np.bincount(tri.ravel(), np.repeat(area / 3., 3), count)
+    positive = mass[mass > 0.]
+    mass = np.maximum(mass, .1 * float(np.median(positive)) if len(positive) else 1e-12)
+    data_mass = mass * (1. if data is None else np.asarray(data, dtype=np.float64))
+    nodes = np.unique(np.concatenate((a, b)))
+    slot = np.full(count, -1, dtype=np.int64)
+    slot[nodes] = np.arange(len(nodes))
+    la, lb = slot[a], slot[b]
+    size = len(nodes)
+    degree = np.bincount(la, w, size) + np.bincount(lb, w, size)
+    # Energy rows: the Laplacian at vertices inside the region (the ring's
+    # rows would see only part of their edges). Open-edge vertices have
+    # neighbors on one side only, so their Laplacian is not zero even on flat
+    # fabric; counting it would pull hems and cuffs inward. Their neighbors'
+    # rows still keep them smooth.
+    inside = region & ~getattr(topology, 'boundary', np.zeros(count, dtype=bool))
+    row_weight = np.where(inside[nodes], 1. / mass[nodes], 0.)
+    unknown = free[nodes] & (degree > 0.)
+    index = np.flatnonzero(unknown)
+    if not len(index):
+        return out
+    scale = float(length) ** 4
+
+    def laplacian(x):
+        result = degree[:, None] * x
+        for k in range(x.shape[1]):
+            result[:, k] -= np.bincount(la, w * x[lb, k], size) + np.bincount(lb, w * x[la, k], size)
+        return result
+
+    def thin_plate(x):
+        return laplacian(row_weight[:, None] * laplacian(x))
+
+    local = values[nodes]
+    fixed_part = np.where(unknown[:, None], 0., local)
+    rhs = data_mass[nodes][index, None] * local[index] - scale * thin_plate(fixed_part)[index]
+
+    def apply(x):
+        full = np.zeros((size, x.shape[1]))
+        full[index] = x
+        return data_mass[nodes][index, None] * x + scale * thin_plate(full)[index]
+
+    # Jacobi preconditioner: diagonal of the thin-plate operator.
+    squared = np.bincount(la, w * w * row_weight[lb], size) + np.bincount(lb, w * w * row_weight[la], size)
+    diagonal = (data_mass[nodes] + scale * (degree * degree * row_weight + squared))[index, None]
+    out[nodes[index]] = _conjugate_gradient(apply, rhs, np.maximum(diagonal, 1e-300), local[index].copy(),
+                                            iterations, tolerance)
+    return out
+
+
+def smooth_surface(topology, xyz, weight, freedom, length):
+    """Relax target without any reference: lumps narrower than about six ``length`` are smoothed away.
+
+    Thin-plate smoothing of the positions themselves (``smooth_implicit``):
+    wide shapes (breasts, hips, deliberate bulges) stay and curved fabric
+    does not shrink, while bands and blotches from fitting or sculpting go.
+    Reference folds as small as the lumps are smoothed too; the reference
+    relax keeps those.
+    """
+    region = weight > 0.
+    free = region & (freedom > 1e-3)
+    if not free.any():
+        return xyz.copy()
+    return smooth_implicit(xyz, topology, xyz, region, free, length)
+
+
+def relax(topology, xyz, weight, freedom, reference=None, iterations=RELAX_ITERATIONS, length=None, labels=None):
     """Relax target for the brush area (``weight`` > 0).
 
     With a reference: the reference stretched to the area's current size
-    plus the smoothed residual. Smoothing that residual with the surroundings
-    fixed removes lumps and uneven spacing but keeps the reference's folds,
-    deliberate resizing and smooth offsets such as fabric pushed out from the
-    body (instead of restoring the reference's local size, which pulled such
-    fabric back in). Without a reference: Taubin smoothing (no shrinkage, but
-    no fold restoration either). Returns full positions; the caller blends by
-    weight and strength.
+    (per separate piece with ``labels``) plus the smoothed residual.
+    Smoothing that residual with the surroundings fixed removes lumps and
+    uneven spacing but keeps the reference's folds, deliberate resizing and
+    smooth offsets such as fabric pushed out from the body (instead of
+    restoring the reference's local size, which pulled such fabric back in).
+    ``length`` smooths the residual's lumps narrower than about six times
+    that physical distance and keeps its wide parts (``smooth_implicit``),
+    so a garment refit to another body far from its reference is not pulled
+    back toward it; without it, ``iterations`` neighbor-averaging steps.
+    Without a reference: Taubin smoothing (no shrinkage, but no fold
+    restoration either). Returns full positions; the caller blends by weight
+    and strength.
     """
     region = weight > 0.
     free = region & (freedom > 1e-3)
@@ -501,8 +634,48 @@ def relax(topology, xyz, weight, freedom, reference=None, iterations=RELAX_ITERA
         return xyz.copy()
     if reference is None:
         return smooth_field(xyz, topology, region, free, (.5, -.53) * 3)
-    rest = matched_reference(reference, xyz, weight)
+    rest = matched_reference(reference, xyz, weight, labels)
+    if length:
+        return rest + smooth_implicit(xyz - rest, topology, xyz, region, free, length)
     return rest + smooth_field(xyz - rest, topology, region, free, (.6,) * iterations)
+
+
+def even_gap(topology, xyz, weight, freedom, body, reach, length):
+    """Relax target that evens out the gap between fabric and body (tight clothing).
+
+    The signed distance to the body is smoothed along the garment over
+    ``length`` and each vertex moves along the body normal to the smoothed
+    distance, so lumps and bands from an uneven gap disappear while the
+    body's own shape (chest, hips) is followed exactly and nothing shrinks.
+    Fabric without a clear body surface under it (seen from the side,
+    standing across the skin) only passes the smoothing on and does not move.
+    """
+    region = weight > 0.
+    touch = region[topology.a] | region[topology.b]
+    nodes = np.unique(np.concatenate((topology.a[touch], topology.b[touch], np.flatnonzero(region))))
+    target = xyz.copy()
+    if not len(nodes):
+        return target
+    location, normal, ok = body.nearest(xyz[nodes], reach)
+    gap = np.zeros(len(xyz))
+    gap[nodes] = np.einsum('ij,ij->i', xyz[nodes] - location, normal)
+    cloth = vertex_normals(xyz, triangles_touching(topology, region))
+    ok &= np.abs(np.einsum('ij,ij->i', cloth[nodes], normal)) >= .35
+    trusted = np.zeros(len(xyz), dtype=bool)
+    trusted[nodes[ok]] = True
+    in_nodes = np.zeros(len(xyz), dtype=bool)
+    in_nodes[nodes] = True
+    free = region & (freedom > 1e-3)
+    # Untrusted vertices carry the field without a data term; outside the
+    # region they would pin it to a meaningless gap, so they float as well.
+    floating = in_nodes & ~trusted
+    smoothed = smooth_implicit(gap[:, None], topology, xyz, region | floating, free | floating, length,
+                               data=trusted.astype(np.float64) + 1e-9)[:, 0]
+    move = nodes[ok]
+    move = move[free[move]]
+    rows = np.searchsorted(nodes, move)
+    target[move] += normal[rows] * (smoothed[move] - gap[move])[:, None]
+    return target
 
 
 def keep_clearance(body, before, after, members, clearance, reach):

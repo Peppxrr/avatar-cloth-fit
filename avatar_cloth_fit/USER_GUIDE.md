@@ -138,6 +138,26 @@ shape keys), or the Cloth Fit backup. The panel shows which one is used.
 Without any, it falls back to non-shrinking smoothing, which removes lumps but
 cannot restore folds.
 
+Smoothing works over a distance tied to the brush size, not a number of
+vertices, so dense meshes smooth as well as coarse ones: lumps up to about the
+brush radius go, wider shapes stay, curved fabric does not shrink and open
+edges (hems, cuffs, necklines) stay put. Use a larger radius for wider bands.
+**Smooth toward** (tool header) picks what the fabric is evened out toward:
+
+* **Keep shape** (default): the reference, as described above. A garment
+  refit to a new body far from its reference is not pulled back toward it.
+* **Smooth lumps**: the surface itself, ignoring the reference. For lumps
+  and bands that are in the reference too (a bodysuit sculpted or fitted
+  unevenly before); it also smooths away small folds.
+* **Even gap**: the distance to the **Body**. For tight clothing whose lumps
+  come from an uneven gap; the body's own shape is followed exactly.
+
+A strap, belt or pocket brushed together with the fabric under it never sinks
+into that fabric. Lumpy *shading* on a smooth surface (split normals, a
+kitbash seam with custom normals) is not a shape problem: Shape Relax cannot
+change normals; fix those with normal tools on a copy without shape keys, or
+an add-on that applies modifiers to meshes with shape keys.
+
 #### Region Resize
 
 Change the width of a sleeve, pant leg, waistband or strap without scaling

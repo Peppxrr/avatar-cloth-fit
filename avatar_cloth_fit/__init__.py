@@ -152,6 +152,12 @@ class ACF_Settings(bpy.types.PropertyGroup):
         ('INWARD', 'Tighten', 'Only pull loose fabric in toward the clearance'),
         ('OUTWARD', 'Loosen', 'Only push fabric that is closer than the clearance outward'),
         ('RESOLVE', 'Resolve clipping', 'Only push fabric that is inside the body out to the clearance')))
+    relax_target: EnumProperty(name='Smooth toward', default='REFERENCE', items=(
+        ('REFERENCE', 'Keep shape', 'Even out lumps and spacing but keep the reference folds, resizing and offsets'),
+        ('SURFACE', 'Smooth lumps', 'Smooth away lumps and bands up to about the brush size, ignoring the reference; '
+                                    'wider shapes stay and nothing shrinks'),
+        ('BODY', 'Even gap', 'Even out the distance to the avatar Body: removes lumps and bands on tight clothing '
+                             'while following the body shape (needs a Body)')))
     fit_clearance: FloatProperty(name='Clearance', default=.003, min=0., soft_max=.05, subtype='DISTANCE', unit='LENGTH',
                                  description='Target gap between fabric and skin for Fit to Body. Shape Relax never '
                                              'pulls fabric closer to the Body than this (or than it already was)')

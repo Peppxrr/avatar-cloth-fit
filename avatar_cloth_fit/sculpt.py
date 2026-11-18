@@ -403,6 +403,9 @@ BRUSHES = (('GRAB', 'Smart Grab', 'Pull fabric like an elastic grab; folds and s
 # event places at most MAX_DABS (farther apart, with matching strength), so a
 # fast stroke never queues more work than the viewport can show.
 SPACING, MAX_DABS = .15, 3
+# Shape Relax smoothing length as a share of the brush radius (thin-plate,
+# resolution independent): lumps up to about the brush radius go.
+RELAX_LENGTH = .2
 
 
 class ACF_OT_brush_stroke(bpy.types.Operator):
@@ -466,7 +469,7 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
             self.lengths = self.topo.lengths(self.edit.start)
             self.reference = reference(obj, self.edit) if self.brush == 'RELAX' else None
             self.layers = brushes.Layers(self.topo, self.surface, self.edit.start, self.body, settings.fit_reach,
-                                         .5 * settings.fit_reach) if self.brush == 'FIT' else None
+                                         .5 * settings.fit_reach) if self.body is not None else None
             self.last = None
             self._dab(self.mouse, settings.brush_strength)
             self._write()
@@ -544,9 +547,21 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
             self.reliable += int(reliable.sum())
             self.ambiguous += int((~reliable).sum())
         else:
-            target = brushes.relax(self.topo, self.positions, weight, self.freedom, self.reference)
+            # Smoothing reaches a share of the brush radius on any mesh density.
+            length = RELAX_LENGTH * radius
+            if settings.relax_target == 'BODY' and self.body is not None:
+                target = brushes.even_gap(self.topo, self.positions, weight, self.freedom, self.body,
+                                          settings.fit_reach, length)
+            elif settings.relax_target == 'SURFACE':
+                target = brushes.smooth_surface(self.topo, self.positions, weight, self.freedom, length)
+            else:
+                target = brushes.relax(self.topo, self.positions, weight, self.freedom, self.reference,
+                                       length=length, labels=self.topo.labels)
             before = self.positions[members]
             self.positions[members] += (target[members] - before) * (strength * weight[members])[:, None]
+            if self.layers is not None:
+                # Straps and pockets brushed together with the fabric under them never sink into it.
+                self.layers.hold(self.positions, members)
             if self.body is not None:
                 brushes.keep_clearance(self.body, before, self.positions, members, settings.fit_clearance,
                                        settings.fit_reach)
@@ -928,7 +943,9 @@ def draw_brush_settings(context, layout, brush):
     if brush == 'FIT':
         layout.prop(s, 'fit_mode', text='')
         layout.prop(s, 'fit_clearance')
-    elif brush == 'RELAX' and s.body is not None:
+    if brush == 'RELAX':
+        layout.prop(s, 'relax_target', text='')
+    if brush == 'RELAX' and s.body is not None:
         layout.prop(s, 'fit_clearance')
     layout.prop(context.scene.tool_settings.sculpt, 'use_automasking_topology', text='Topology', toggle=True)
     obj = context.active_object

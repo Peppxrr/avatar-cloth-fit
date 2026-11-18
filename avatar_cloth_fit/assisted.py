@@ -147,31 +147,48 @@ def fit_rigid(source, target, weights):
 class Accessories:
     """Rigid accessory islands that follow the fabric they sit on.
 
-    Each accessory vertex is bound to its nearest point on the fabric (any
-    triangle not belonging to an accessory). An accessory farther than half its
-    own size from the fabric is not attached and stays put. ``place`` moves an
-    accessory by the best rigid fit to its fabric points' motion, so it never
-    bends or scales.
+    Each accessory belongs to one fabric part (``parts.attachment_hosts``: a
+    buckle on a strap follows the strap, not the pants under it) and each of
+    its vertices is bound to its nearest point on that part. An accessory
+    farther than half its own size from all fabric is not attached and stays
+    put. ``place`` moves an accessory by the best rigid fit to its fabric
+    points' motion, so it never bends or scales. ``labels`` (per vertex)
+    defines the parts; default: connected mesh islands of ``triangles``.
+    ``hosts`` (one label or None per island, e.g. cached ``self.hosts`` of an
+    earlier instance) skips choosing the hosts again.
     """
 
-    def __init__(self, xyz, triangles, islands):
+    def __init__(self, xyz, triangles, islands, labels=None, hosts=None):
+        from .parts import attachment_hosts
+        from .topology import connected_labels
         self.xyz = np.asarray(xyz, dtype=np.float64)
+        triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
         self.islands = [np.asarray(members, dtype=np.int64) for members in islands if len(members)]
         mask = np.zeros(len(self.xyz), dtype=bool)
         for members in self.islands:
             mask[members] = True
         self.mask = mask
         size = max(float(np.ptp(self.xyz, axis=0).max()) if len(self.xyz) else 1., 1e-9)
-        fabric = triangles[~np.any(mask[triangles], axis=1)] if len(triangles) else triangles
-        tree = BVHTree.FromPolygons(self.xyz.tolist(), fabric.tolist(), all_triangles=True) \
-            if len(fabric) and self.islands else None
+        if labels is None:
+            labels = connected_labels(triangles[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2), len(self.xyz))
+        if hosts is None:
+            hosts = attachment_hosts(self.xyz, triangles, labels, self.islands, size) if self.islands else []
+        else:
+            fabric = triangles[~np.any(mask[triangles], axis=1)] if len(triangles) else triangles
+            fabric_label = np.asarray(labels)[fabric[:, 0]]
+            hosts = [None if label is None else (label, fabric[fabric_label == label]) for label in hosts]
+        self.hosts = [None if host is None else host[0] for host in hosts]
         self.attachments = []
-        for members in self.islands:
-            points = self.xyz[members]
-            extent = float(np.linalg.norm(np.ptp(points, axis=0)))
-            hits = [tree.find_nearest(Vector(p)) for p in points] if tree else []
-            if not hits or any(hit[0] is None for hit in hits) or \
-                    min(hit[3] for hit in hits) > .5 * extent + 1e-4 * size:
+        trees = {}
+        for members, host in zip(self.islands, hosts):
+            if host is None:
+                self.attachments.append(None)
+                continue
+            label, fabric = host
+            if label not in trees:
+                trees[label] = BVHTree.FromPolygons(self.xyz.tolist(), fabric.tolist(), all_triangles=True)
+            hits = [trees[label].find_nearest(Vector(p)) for p in self.xyz[members]]
+            if any(hit[0] is None for hit in hits):
                 self.attachments.append(None)
                 continue
             faces = fabric[np.array([hit[2] for hit in hits])]
@@ -247,6 +264,85 @@ class Geodesics:
         return refine_distances(distance, *self._corner, sweeps, self.tolerance)
 
 
+# Stiffness of a weld (see ``coincident_pairs``) relative to typical edges:
+# firm enough to keep the seam closed, mild enough for the solvers.
+WELD_STIFFNESS = 5.
+
+
+def coincident_pairs(xyz, skip=None, tolerance=1e-5):
+    """Vertex pairs at the same spot: welds of unmerged seams and stacked copies.
+
+    Imports often split a garment at UV seams or ship double-sided parts as
+    two identical copies; their vertices coincide without sharing an edge,
+    so the pieces look like one but count as separate islands. Treating such
+    pairs as connected keeps them together. ``skip`` marks vertices that never
+    weld (rigid accessories follow their fabric instead). ``tolerance`` is a
+    share of the mesh size. Returns an (n, 2) array.
+    """
+    from mathutils.kdtree import KDTree
+    xyz = np.asarray(xyz, dtype=np.float64)
+    if len(xyz) < 2:
+        return np.zeros((0, 2), dtype=np.int64)
+    radius = tolerance * max(float(np.ptp(xyz, axis=0).max()), 1e-9)
+    # Only vertices sharing a rounded spot with another (in either of two
+    # half-shifted grids) can coincide; the tree checks just those.
+    candidate = np.zeros(len(xyz), dtype=bool)
+    for shift in (0., .5):
+        keys = np.floor(xyz / (2. * radius) + shift).astype(np.int64)
+        _, inverse, counts = np.unique(keys, axis=0, return_inverse=True, return_counts=True)
+        candidate |= counts[inverse.ravel()] > 1
+    if skip is not None:
+        candidate &= ~np.asarray(skip, dtype=bool)
+    members = np.flatnonzero(candidate)
+    if len(members) < 2:
+        return np.zeros((0, 2), dtype=np.int64)
+    tree = KDTree(len(members))
+    for slot, index in enumerate(members.tolist()):
+        tree.insert(xyz[index], slot)
+    tree.balance()
+    pairs = []
+    for slot, index in enumerate(members.tolist()):
+        for _, other, _ in tree.find_range(xyz[index], radius):
+            if other > slot:
+                pairs.append((index, int(members[other])))
+    return np.array(pairs, dtype=np.int64).reshape(-1, 2)
+
+
+def add_welds(a, b, w, welds, mask=None):
+    """Append weld springs (those touching ``mask`` if given) to an edge list."""
+    welds = np.asarray(welds, dtype=np.int64).reshape(-1, 2)
+    if mask is not None and len(welds):
+        welds = welds[mask[welds[:, 0]] | mask[welds[:, 1]]]
+    if not len(welds):
+        return a, b, w
+    return (np.concatenate((a, welds[:, 0])), np.concatenate((b, welds[:, 1])),
+            np.concatenate((w, np.full(len(welds), WELD_STIFFNESS))))
+
+
+def close_welds(positions, welds, held=None):
+    """Put every welded group back on one spot (in place), so seams never open.
+
+    The group moves to the mean of its members, or of its ``held`` members
+    (masked or pinned vertices keep their place) when it has any.
+    """
+    welds = np.asarray(welds, dtype=np.int64).reshape(-1, 2)
+    if not len(welds):
+        return positions
+    from .topology import connected_labels
+    members = np.unique(welds)
+    slot = np.full(len(positions), -1, dtype=np.int64)
+    slot[members] = np.arange(len(members))
+    group = connected_labels(slot[welds], len(members))
+    weight = np.ones(len(members))
+    if held is not None:
+        weight += 1e6 * np.asarray(held, dtype=bool)[members]
+    total = np.bincount(group, weight, len(members))
+    for k in range(3):
+        mean = np.bincount(group, weight * positions[members, k], len(members)) / np.maximum(total, 1e-30)
+        positions[members, k] = mean[group]
+    return positions
+
+
 def path_graph(triangles, edges, count):
     """Unique mesh edges (a, b) and unfolding shortcuts (ea, eb, c, d).
 
@@ -296,7 +392,7 @@ def path_lengths(xyz, a, b, shortcuts):
 class Region:
     """Everything about one adjustment that does not change while dragging."""
 
-    def __init__(self, xyz, triangles, edges, selected, pinned=None, rigid=()):
+    def __init__(self, xyz, triangles, edges, selected, pinned=None, rigid=(), welds=()):
         self.xyz = np.ascontiguousarray(xyz, dtype=np.float64)
         n = len(self.xyz)
         self.triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
@@ -304,8 +400,12 @@ class Region:
         if not self.selected.any():
             raise ValueError('Select the clothing region to adjust first')
         self.pinned = np.zeros(n, dtype=bool) if pinned is None else np.asarray(pinned, dtype=bool)
-        self.edge_a, self.edge_b, self.edge_w = cotan_edges(self.xyz, self.triangles, edges)
-        self.geodesics = Geodesics(self.xyz, self.triangles, edges)
+        # Welded seams (coincident vertices of separate pieces) act as one surface.
+        welds = np.asarray(welds, dtype=np.int64).reshape(-1, 2)
+        self.welds = welds
+        self.edge_a, self.edge_b, self.edge_w = add_welds(*cotan_edges(self.xyz, self.triangles, edges), welds)
+        self.geodesics = Geodesics(self.xyz, self.triangles, np.concatenate(
+            (np.asarray(edges, dtype=np.int64).reshape(-1, 2), welds)))
         self.size = max(float(np.ptp(self.xyz, axis=0).max()), 1e-9)
         self.rigid = [np.asarray(members, dtype=np.int64) for members in rigid if len(members)]
         self.rigid_mask = np.zeros(n, dtype=bool)
@@ -354,6 +454,7 @@ class Region:
         active = np.flatnonzero((weight > 0.) & ~self.rigid_mask)
         if len(active):
             out[active] = control.apply(self.xyz[active], weight[active])
+        close_welds(out, self.welds, self.pinned)
         self._place_rigid(out, control, weight)
         return out
 
@@ -361,7 +462,10 @@ class Region:
         if not self.rigid:
             return
         if self._attachments is None:
-            self._attachments = Accessories(self.xyz, self.triangles, self.rigid)
+            from .topology import connected_labels
+            parts = connected_labels(np.concatenate((self.triangles[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2),
+                                                     self.welds)), len(self.xyz))
+            self._attachments = Accessories(self.xyz, self.triangles, self.rigid, parts)
         for index, members in enumerate(self.rigid):
             source = self.xyz[members]
             if self.pinned[members].any():
@@ -444,6 +548,7 @@ class Region:
         for step in STEPS:
             trial = positions.copy()
             trial[free_index] += step * (y[free_index] - positions[free_index])
+            close_welds(trial, self.welds, self.pinned)
             self._place_rigid(trial, control, weight)
             after = self.measure(trial, control, weight)
             if (after['flipped_faces'] <= before['flipped_faces']

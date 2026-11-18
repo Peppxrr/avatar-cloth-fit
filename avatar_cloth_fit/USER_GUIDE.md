@@ -74,7 +74,10 @@ tool header) controls brush reach:
 
 * **On:** reach follows the surface of the connected piece under the cursor.
   Separate islands and nearby layers stay put. Protected hardware follows
-  the fabric it is attached to and stays rigid.
+  the piece it is attached to (a buckle its strap, not the pants under the
+  strap) and stays rigid. Pieces that only meet at unmerged, coincident
+  vertices (a seam split on import, a double-sided part made of two identical
+  copies) count as connected and are kept closed.
 * **Off:** reach uses straight-line distance, like Blender's brushes, so nearby
   layers and separate pieces can move together. Hardware in reach is brushed
   directly and kept rigid.
@@ -109,6 +112,10 @@ gently, not a shrinkwrap of the whole outfit.
   to it; it follows its reliable neighbors. The status bar reports how much of
   a stroke was ambiguous.
 * **Reach**: fabric farther than this from the body is left alone.
+* Pieces lying on other fabric of the same garment — straps, belts, pockets,
+  patches — keep their gap above that fabric instead of being pulled through
+  it to the body. When the fabric beneath moves in the same stroke, they move
+  with it.
 
 #### Shape Relax
 
@@ -225,11 +232,12 @@ see the **Topology** toggle above.
 * **Separate pieces.** The change spreads only through connected fabric. A
   lining, pocket, strap or second layer that is a separate mesh island stays
   put unless you select it too — even if it is a millimeter away. Select every
-  island that should move (**L** on each).
+  island that should move (**L** on each). Pieces joined only by coincident,
+  unmerged vertices count as connected and stay closed.
 * **Accessories.** Islands marked with **Mark Hardware / Accessory** (Belts &
   Hardware panel), or small detached metal pieces found by **Detect metal
-  hardware**, never bend or scale. They move as one rigid piece with the fabric
-  they sit on (or with the control when selected). To resize one on purpose,
+  hardware**, never bend or scale. They move as one rigid piece with the piece
+  they sit on or are threaded on (or with the control when selected). To resize one on purpose,
   clear its mark first. A pinned vertex on an accessory keeps it fixed.
 * **Detail and volume.** Rotation and scale are interpolated, not blended, so a
   partly rotated region keeps its distance from the pivot instead of shrinking,
@@ -320,6 +328,7 @@ Distances in percent are relative to the avatar's largest dimension
 | Patchy or blotchy weights, hip weight on legs | Raise **Transition smoothing** to 1.5–2.5%. Make sure **Body** is the skin mesh. |
 | Tight clothing slides over joints instead of following them | Lower **Transition smoothing** to 0.3–0.6%. |
 | Skirt or coat tears between the legs | Raise **Transition smoothing**; give the skirt its own bones on the avatar and keep **Preserve clothing-only bones** on. |
+| Inner thighs clip when the legs come together (`legs_together`, `isolated_hip_adduct` in the report) | Loose pant legs overlap when the thighs touch; weights cannot move fabric out of the way without pulling it when the legs spread. Use **Fit to Body** with Direction **Tighten** on the inner thighs (Topology on), then fit again. |
 | Belt or strap kinks | **L**, **Mark Belt / Strap**, then raise **Strap smoothing**. |
 | Buttons, buckles or rings bend | **L**, **Mark Hardware / Accessory**. |
 | Breasts, belly or butt poke through when they jiggle | Keep **Probe secondary bones** on; the avatar's PhysBone bones must weight the body there. |
@@ -336,9 +345,13 @@ For a flexible belt or strap, enter Edit Mode, hover it, press **L** and click
 thickness while keeping joint motion and protected strap weights.
 
 For buttons, buckles, rings and other detached pieces, click
-**Mark Hardware / Accessory**. Each piece receives one shared, normalized weight
-blend from its closest fabric contact (not just the dominant bone), so it
-follows the fabric without bending, and Assisted Fit moves it rigidly.
+**Mark Hardware / Accessory**. Each piece belongs to the one fabric piece it
+sits on or is threaded on (a buckle's strap, not the pants under the strap)
+and receives one shared, normalized weight blend from its closest contact with
+it (not just the dominant bone), so it follows that fabric without bending, and
+Assisted Fit moves it rigidly. Hardware welded into its fabric (eyelets and
+grommets whose vertices coincide with the hole's) instead takes the fabric's
+weights point by point, so it cannot come loose from a bending belt.
 **Detect metal hardware** finds pieces with metal material names or a constant
 metallic shader automatically, ignoring materials the main piece also uses. Inspect detected
 parts before fitting; mark hardware explicitly if needed.
@@ -366,6 +379,25 @@ inspect the result in poses before export. Locked groups keep their bones. Other
 armature share the new armature. **Restore Backup** undoes it and deletes the
 armature once nothing uses it. The choice is stored as JSON on the armature
 (`acf_bone_report`) and in a **Cloth Fit Armature – …** text.
+
+**Keep clothing-only bones** (on by default) keeps bones that only the
+garment's own armature has, such as strap, string or PhysBone chains. The new
+armature is still a copy of the avatar armature, also for clothing bound to its
+asset armature. Bones the asset armature shares with the avatar (matched by
+name and hierarchy) give their weights to the avatar's groups. Locked groups are
+not merged and are listed in the report. Weighted clothing-only bones, plus the
+parents their chain needs, are copied onto the new armature under the matching
+avatar bone (for example a strap under the thigh), and their weights stay as
+they are. **Clothing bones from** picks that armature, for example a freshly
+imported FBX of the original asset. When empty, the add-on uses the armature
+deforming the clothing, if it is not the avatar's. If the garment was reshaped
+since import, the copied bones move with it. The add-on compares the asset's own
+mesh (same vertices and faces) with the garment's current shape; without that
+mesh, it uses the garment's backup or Basis key. If the strap groups were
+deleted from the garment, they are copied from that asset mesh. Turn the option
+off to drop those bones; their weights then go to the nearest matching avatar
+bone. The report lists `grafted_bones`, `merged_asset_groups`,
+`copied_asset_weights` and `relocation`.
 
 ### Reports
 

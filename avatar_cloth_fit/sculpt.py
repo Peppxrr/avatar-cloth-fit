@@ -16,7 +16,7 @@ from bpy_extras.view3d_utils import (location_3d_to_region_2d, region_2d_to_loca
                                      region_2d_to_vector_3d)
 from mathutils import Vector
 from . import brushes, engine
-from .assisted import Accessories
+from .assisted import Accessories, close_welds, coincident_pairs
 
 REFERENCE = 'acf_reference'
 _TOPOLOGY = {}
@@ -24,23 +24,71 @@ _BODY = {}
 
 
 # ------------------------------------------------------------------ mesh access
-def topology(obj):
-    """Connectivity of ``obj`` (cached until its topology or datablock changes)."""
+def topology(obj, auto_hardware=True):
+    """Connectivity of ``obj`` (cached until its topology, datablock or accessories change).
+
+    Coincident vertices of separate pieces are welded (``assisted.coincident_pairs``)
+    except on protected accessories, which follow their fabric instead;
+    ``accessories`` lists those islands (``engine.protected_islands``).
+    """
     mesh = obj.data
     key = (mesh.as_pointer(), len(mesh.vertices), len(mesh.edges), len(mesh.loops))
     cached = _TOPOLOGY.get(obj.name)
     if cached and cached[0] == key:
-        return cached[1]
+        triangles, polygon, edges, islands = cached[1]
+    else:
+        mesh.calc_loop_triangles()
+        triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
+        mesh.loop_triangles.foreach_get('vertices', triangles)
+        triangles = triangles.reshape(-1, 3)
+        polygon = np.empty(len(mesh.loop_triangles), dtype=np.int64)
+        mesh.loop_triangles.foreach_get('polygon_index', polygon)
+        edges = np.empty(len(mesh.edges) * 2, dtype=np.int64)
+        mesh.edges.foreach_get('vertices', edges)
+        edges = edges.reshape(-1, 2)
+        from .topology import connected_labels
+        islands = connected_labels(np.concatenate((edges, triangles[:, [[0, 1], [1, 2], [2, 0]]].reshape(-1, 2))),
+                                   len(mesh.vertices))
+        _TOPOLOGY[obj.name] = (key, (triangles, polygon, edges, islands), {})
+        cached = _TOPOLOGY[obj.name]
+    # Accessories depend on materials, marks and the setting, not on topology.
     mesh.calc_loop_triangles()
-    triangles = np.empty(len(mesh.loop_triangles) * 3, dtype=np.int64)
-    mesh.loop_triangles.foreach_get('vertices', triangles)
-    polygon = np.empty(len(mesh.loop_triangles), dtype=np.int64)
-    mesh.loop_triangles.foreach_get('polygon_index', polygon)
-    edges = np.empty(len(mesh.edges) * 2, dtype=np.int64)
-    mesh.edges.foreach_get('vertices', edges)
-    result = brushes.Topology(len(mesh.vertices), triangles.reshape(-1, 3), edges.reshape(-1, 2))
-    result.polygon = polygon
-    _TOPOLOGY[obj.name] = (key, result)
+    accessories = engine.protected_islands(obj, islands, triangles, auto_hardware)
+    coordinates = np.empty(len(mesh.vertices) * 3)
+    mesh.vertices.foreach_get('co', coordinates)
+    coordinates = coordinates.reshape(-1, 3)
+    signature = tuple(int(members[0]) for members in accessories)
+    variants = cached[2]
+    if signature in variants:
+        # Welds depend on positions (Edit Mode moves keep the counts): rebuild
+        # once a welded pair no longer coincides.
+        welds = variants[signature].welds
+        if len(welds):
+            gap = np.linalg.norm(coordinates[welds[:, 0]] - coordinates[welds[:, 1]], axis=1).max()
+            if gap > 2e-5 * max(float(np.ptp(coordinates, axis=0).max()), 1e-9):
+                variants.clear()
+    if signature not in variants:
+        accessory = np.zeros(len(mesh.vertices), dtype=bool)
+        for members in accessories:
+            accessory[members] = True
+        welds = coincident_pairs(coordinates, accessory)
+        result = brushes.Topology(len(mesh.vertices), triangles, edges, welds)
+        result.polygon = polygon
+        result.accessories = accessories
+        variants.clear()
+        variants[signature] = result
+    return variants[signature]
+
+
+def accessories(topo, xyz, islands):
+    """Rigid accessory follower for a stroke; each one's host part is chosen once per topology."""
+    if not islands:
+        return None
+    cached = getattr(topo, 'hosts', None)
+    if cached is not None and cached[0] == tuple(int(members[0]) for members in islands):
+        return Accessories(xyz, topo.triangles, islands, topo.labels, cached[1])
+    result = Accessories(xyz, topo.triangles, islands, topo.labels)
+    topo.hosts = (tuple(int(members[0]) for members in islands), result.hosts)
     return result
 
 
@@ -213,8 +261,10 @@ def freedom(obj, settings, topo, edit=None, protect=True):
             for assignment in vertex.groups:
                 if assignment.group == index and assignment.weight > 0.:
                     result[vertex.index] = 0.
-    mesh.calc_loop_triangles()
-    islands = engine.protected_islands(obj, topo.labels, topo.triangles, settings.attach_hardware)
+    islands = getattr(topo, 'accessories', None)
+    if islands is None:
+        mesh.calc_loop_triangles()
+        islands = engine.protected_islands(obj, topo.islands, topo.triangles, settings.attach_hardware)
     for members in islands if protect else ():
         result[members] = 0.
     if edit is not None:
@@ -378,7 +428,7 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
         try:
             check_rest(obj, settings)
             self.edit = Edit(obj)
-            self.topo = topology(obj)
+            self.topo = topology(obj, settings.attach_hardware)
             # Blender's Topology automasking: reach only the connected part under the cursor;
             # accessories then follow their fabric. Without it the brush moves them directly (kept rigid).
             self.connected = context.scene.tool_settings.sculpt.use_automasking_topology
@@ -387,7 +437,7 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
             self.body = body_surface(context, settings, obj) if self.brush == 'FIT' or (
                 self.brush == 'RELAX' and settings.body is not None and settings.body.type == 'MESH'
                 and settings.body != obj) else None
-            self.accessories = Accessories(self.edit.start, self.topo.triangles, islands) if islands else None
+            self.accessories = accessories(self.topo, self.edit.start, islands)
             self.signs = symmetry(obj.data)
         except ValueError as exc:
             self.report({'ERROR'}, str(exc))
@@ -415,6 +465,8 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
         else:
             self.lengths = self.topo.lengths(self.edit.start)
             self.reference = reference(obj, self.edit) if self.brush == 'RELAX' else None
+            self.layers = brushes.Layers(self.topo, self.surface, self.edit.start, self.body, settings.fit_reach,
+                                         .5 * settings.fit_reach) if self.brush == 'FIT' else None
             self.last = None
             self._dab(self.mouse, settings.brush_strength)
             self._write()
@@ -422,6 +474,7 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
     def _write(self):
+        close_welds(self.positions, self.topo.welds, self.freedom <= 1e-3)
         if self.accessories is not None:
             if self.connected:
                 self.accessories.follow(self.positions)
@@ -480,7 +533,14 @@ class ACF_OT_brush_stroke(bpy.types.Operator):
             normals = brushes.vertex_normals(self.positions, brushes.triangles_touching(self.topo, weight > 0.))
             move, reliable = brushes.fit_to_body(self.topo, self.positions, members, normals, self.body,
                                                   settings.fit_clearance, settings.fit_mode, settings.fit_reach)
-            self.positions[members] += move * (strength * weight[members])[:, None]
+            # Straps, belts and pockets lying on other fabric keep their offset
+            # above it (after it moved) instead of going through it to the body.
+            layered = self.layers.lookup(members)
+            move[layered] = 0.
+            amount = strength * weight[members]
+            self.positions[members] += move * amount[:, None]
+            self.layers.follow(self.positions, members[layered], amount[layered], settings.fit_mode,
+                               .1 * settings.fit_clearance)
             self.reliable += int(reliable.sum())
             self.ambiguous += int((~reliable).sum())
         else:
@@ -579,14 +639,14 @@ class ACF_OT_region_resize(bpy.types.Operator):
         try:
             check_rest(obj, settings)
             self.edit = Edit(obj)
-            self.topo = topology(obj)
+            self.topo = topology(obj, settings.attach_hardware)
             self.freedom, islands = freedom(obj, settings, self.topo, self.edit)
             surface = brushes.Surface(self.topo, self.edit.start)
             hit = cast(surface, self.region, self.view, mouse)
             if hit is None:
                 return {'PASS_THROUGH'}
             self.area_mask = face_set_region(obj, self.topo, hit[2], self.freedom)
-            self.accessories = Accessories(self.edit.start, self.topo.triangles, islands) if islands else None
+            self.accessories = accessories(self.topo, self.edit.start, islands)
             self.settings = settings
             self._build()
         except ValueError as exc:
@@ -612,6 +672,7 @@ class ACF_OT_region_resize(bpy.types.Operator):
 
     def _preview(self, context):
         self.positions = self.resize.deform()
+        close_welds(self.positions, self.topo.welds, self.freedom <= 1e-3)
         if self.accessories is not None:
             self.accessories.follow(self.positions)
         self.edit.write(self.positions)
@@ -828,6 +889,7 @@ class ACF_OT_region_resize(bpy.types.Operator):
         self._end(context)
         positions = self.resize.deform()
         positions, stats = self.resize.relax(positions, self.settings.assist_relax)
+        close_welds(positions, self.topo.welds, self.freedom <= 1e-3)
         if self.accessories is not None:
             self.accessories.follow(positions)
         self.edit.write(positions)

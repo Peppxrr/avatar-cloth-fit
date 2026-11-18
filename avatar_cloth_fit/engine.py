@@ -697,7 +697,7 @@ def apply_part_weights(context, settings):
         transaction.rollback()
 
 
-def clothing_armature_plan(meshes, rig, threshold, estimated=None):
+def clothing_armature_plan(meshes, rig, threshold, estimated=None, required=()):
     """Choose the bones a standalone clothing armature needs.
 
     A deform bone is needed when its normalized weight reaches ``threshold``
@@ -708,8 +708,10 @@ def clothing_armature_plan(meshes, rig, threshold, estimated=None):
     nearest kept ancestor unless its own or the receiving group is locked;
     then it stays and its protected weights are unchanged. ``estimated``
     peaks (from ``body_weight_peaks`` before a fit) count like weights.
+    ``required`` bones (parents of copied clothing-only bones) stay too.
     """
     bones = rig.data.bones
+    required = {name for name in required if bones.get(name)}
     deform = {b.name for b in bones if b.use_deform}
     peak, locked = dict(estimated or {}), set()
     for obj in meshes:
@@ -720,10 +722,10 @@ def clothing_armature_plan(meshes, rig, threshold, estimated=None):
             total = sum(weight for _, weight in row)
             for name, weight in row:
                 peak[name] = max(peak.get(name, 0.), weight / total)
-    if not peak:
+    if not peak and not required:
         raise ValueError(f'The clothing has no weights for deform bones of {rig.name}; choose the avatar body '
                          'or run Fit & refine first')
-    needed = {name for name, value in peak.items() if value >= threshold} | (locked & peak.keys())
+    needed = {name for name, value in peak.items() if value >= threshold} | (locked & peak.keys()) | required
 
     def nearest_kept(name, kept):
         parent = bones[name].parent
@@ -852,7 +854,14 @@ def create_clothing_armature(context, settings):
     clothing uses its actual weights. Other selected meshes share the copy.
     The avatar armature and body are never modified; each mesh is backed up
     and Restore clothing backup returns it to its previous binding.
+
+    With a known avatar armature the copy is always made from it, also for
+    clothing still bound to its own asset armature (``asset_bones``): asset
+    bones that correspond to avatar bones merge into the avatar groups, and
+    weighted asset-only chains (straps, strings, PhysBones) are copied onto
+    the new armature with unchanged weights unless ``keep_asset_bones`` is off.
     """
+    from . import asset_bones
     clothing, body = settings.clothing, settings.body
     if context.mode != 'OBJECT':
         raise ValueError('Switch to Object Mode')
@@ -864,7 +873,12 @@ def create_clothing_armature(context, settings):
     if not meshes:
         raise ValueError('Choose clothing rather than the avatar body or a backup')
     avatar_rig = armature_for(body, settings.armature) if body else settings.armature
-    rig, modifiers = None, []
+    explicit_asset = getattr(settings, 'asset_armature', None)
+    keep_asset = getattr(settings, 'keep_asset_bones', True)
+    # A selected asset mesh (e.g. from a fresh FBX import) is a reference, not clothing.
+    primary = clothing_objects(settings)
+    meshes = [o for o in meshes if o in primary or not asset_bones.is_reference(o, explicit_asset, primary)]
+    rig, modifiers, sources = avatar_rig, [], []
     for obj in meshes:
         if obj.library or obj.override_library:
             raise ValueError('Use local editable clothing; linked/library override objects are not supported')
@@ -878,19 +892,19 @@ def create_clothing_armature(context, settings):
         target = target or avatar_rig
         if target is None or target.type != 'ARMATURE':
             raise ValueError(f'{obj.name} has no armature yet; choose the avatar body (or avatar armature) first')
-        if rig not in (None, target):
-            if not avatar_rig:
-                raise ValueError('Choose the avatar body to combine clothing armatures')
-            rig = avatar_rig
-        elif rig is None:
-            rig = target
+        if avatar_rig is None and rig not in (None, target):
+            raise ValueError('Choose the avatar body to combine clothing armatures')
+        rig = rig or target
         modifiers.append(modifier)
+        sources.append(asset_bones.source_for(modifier.object if modifier else None, avatar_rig, explicit_asset)
+                       if avatar_rig else None)
     # Independently created clothing copies can share a fresh avatar copy.
-    # Require identical rest bones before rebinding: otherwise the meshes need
+    # Bones of the asset armature are mapped by asset_bones; any other rig
+    # needs identical rest bones before rebinding, otherwise the meshes need
     # retargeting by Fit & refine first.
-    for obj, modifier in zip(meshes, modifiers):
+    for obj, modifier, source in zip(meshes, modifiers, sources):
         target = modifier.object if modifier and modifier.object else avatar_rig
-        if target != rig:
+        if target not in (rig, source):
             for bone in target.data.bones:
                 if not bone.use_deform:
                     continue
@@ -906,20 +920,30 @@ def create_clothing_armature(context, settings):
         groups = {g.index for g in obj.vertex_groups if g.name in deform}
         return not any(a.group in groups and a.weight > 0. for v in obj.data.vertices for a in v.groups)
 
-    estimate_from = [obj for obj, modifier in zip(meshes, modifiers) if unfitted(obj, modifier)]
-    estimated = None
-    if estimate_from:
-        if not body or body.type != 'MESH' or armature_for(body, settings.armature) != rig:
-            raise ValueError(f'Choose the avatar body deformed by {rig.name} to pick bones before fitting, '
-                             'or run Fit & refine first')
-        estimated = body_weight_peaks(context, body, estimate_from, rig)
-    plan = clothing_armature_plan(meshes, rig, settings.bone_weight_threshold, estimated)
-    removed_deform = deform & set(plan['removed'])
     view_layer = context.view_layer
     transactions, relinked, created = [], [], None
     try:
         for obj in meshes:
             transactions.append(Transaction(obj))
+        actives = [obj.vertex_groups.active.name if obj.vertex_groups.active else None for obj in meshes]
+        # Asset groups become avatar groups first, so the plan sees them.
+        bound = [modifier is None or modifier.object in (None, source) for modifier, source in zip(modifiers, sources)]
+        extras = asset_bones.prepare(meshes, sources, bound, rig, settings.bone_weight_threshold, keep_asset)
+        estimate_from = [obj for obj, modifier in zip(meshes, modifiers) if unfitted(obj, modifier)]
+        estimated = None
+        if estimate_from:
+            if body and body.type == 'MESH' and armature_for(body, settings.armature) == rig:
+                estimated = body_weight_peaks(context, body, estimate_from, rig)
+            elif not extras.plans:
+                raise ValueError(f'Choose the avatar body deformed by {rig.name} to pick bones before fitting, '
+                                 'or run Fit & refine first')
+            else:
+                estimate_from = []
+        required = set(extras.required)
+        if extras.plans and not required:
+            required.add(identify_bones(rig).get('hips') or rig.data.bones[0].name)
+        plan = clothing_armature_plan(meshes, rig, settings.bone_weight_threshold, estimated, required)
+        removed_deform = deform & set(plan['removed'])
         created = rig.copy()
         created.data = rig.data.copy()
         created.name = created.data.name = clothing.name + ' Armature'
@@ -934,9 +958,17 @@ def create_clothing_armature(context, settings):
         created.hide_viewport = False
         created.hide_set(False)
         _remove_bones(context, created, plan['removed'])
-        for transaction, obj, modifier in zip(transactions, meshes, modifiers):
-            active = obj.vertex_groups.active.name if obj.vertex_groups.active else None
+        asset_bones.graft(context, created, rig, extras)
+        final_deform = {b.name for b in created.data.bones if b.use_deform}
+        clothing_only = extras.priority()
+        for transaction, obj, modifier, active in zip(transactions, meshes, modifiers, actives):
+            moved = extras.merged.get(obj.name, {}).get(active)
+            if moved and moved['into'] and moved['mode'] in ('renamed', 'merged'):
+                active = moved['into']
             _merge_removed_weights(obj, removed_deform, plan['merged'])
+            changed = asset_bones.normalize(obj, extras.touched.get(obj), final_deform, clothing_only)
+            if changed:
+                extras.normalized[obj.name] = changed
             restore_active_group(obj, created, active)
             if modifier is None:
                 # Removed again by rollback and by Restore clothing backup.
@@ -959,6 +991,7 @@ def create_clothing_armature(context, settings):
                   'groups_without_bones': {o.name: sorted(g.name for g in o.vertex_groups
                                                           if g.name not in created.data.bones)[:40]
                                            for o in meshes}}
+        report.update(extras.report())
         created['acf_bone_report'] = json.dumps(report)
         bpy.data.texts.new('Cloth Fit Armature - ' + created.name).write(json.dumps(report, indent=2))
         for transaction in transactions:
@@ -1153,7 +1186,11 @@ class AssistSession:
                         pinned[vertex.index] = True
         auto = settings.attach_hardware if settings is not None else True
         rigid = protected_islands(obj, labels, triangles, auto)
-        self.region = assisted.Region(world, triangles, edges, selected, pinned, rigid)
+        accessory = np.zeros(count, dtype=bool)
+        for members in rigid:
+            accessory[members] = True
+        welds = assisted.coincident_pairs(world, accessory)
+        self.region = assisted.Region(world, triangles, edges, selected, pinned, rigid, welds)
         self.pinned_count = int(pinned.sum())
         self.protected_count = len(rigid)
         if pivot == 'CURSOR':
@@ -1712,7 +1749,7 @@ def run_single(context, settings):
                                                settings.attach_hardware, settings.influence_limit,
                                                smooth_belts=False)
                 parts.pin_sparse(rows, candidates, weights, fixed, fixed_values)
-                for key in ('attached_hardware_islands', 'blended_hardware_islands',
+                for key in ('attached_hardware_islands', 'blended_hardware_islands', 'embedded_hardware_islands',
                             'skipped_protected_hardware', 'skipped_unattached_hardware'):
                     part_stats[key] = stats[key]
             deformation = quality.Deformation(xyz, triangles)
@@ -1872,6 +1909,31 @@ def run_single(context, settings):
             linked_by_source = defaultdict(list)
             for target_name, source_name in links.items():
                 linked_by_source[source_name].append(target_name)
+
+            def garment_bones_moved(bones):
+                """Garment bones a motion of avatar ``bones`` moves (with descendants)."""
+                moving = set().union(*(descendants[b] for b in bones if b in descendants))
+                if clothing_rig == rig:
+                    return moving
+                affected, stack = set(), [t for s in moving for t in linked_by_source.get(s, ())]
+                while stack:
+                    name = stack.pop()
+                    if name not in affected:
+                        affected.add(name)
+                        stack.extend(target_children.get(name, ()))
+                return affected
+
+            def line_weight_independent(line):
+                """Exact: the line moves no bone the garment is weighted to.
+
+                The garment then keeps its rest shape at every angle whatever
+                the weights are (only the avatar moves, e.g. a tail, ears or
+                the torso above pants on a pants-only rig), so no weight
+                decision can change what the line shows.
+                """
+                if any(b not in descendants for b in line['motion']):
+                    return False
+                return not (garment_bones_moved(line['motion']) & used_names)
 
             def line_proven_irrelevant(line):
                 if not linear:
@@ -2054,15 +2116,22 @@ def run_single(context, settings):
             # through range between samples, or severity curves.
             initial = (1.,) if not thorough else tuple(k / 6 for k in range(1, 7))
             min_step = .125 if not thorough else 1. / 24
-            relevant_lines, irrelevant_lines = [], 0
+            # Named core probes are always checked (their report rows show the
+            # avatar's own motion); motion lines that move no garment bone are
+            # skipped: no weight can change what they show.
+            relevant_lines, irrelevant_lines, independent_lines = [], 0, 0
             for line in lines:
+                if line_weight_independent(line):
+                    independent_lines += 1
+                    continue
                 if line['kind'] != 'core' and line_proven_irrelevant(line):
                     irrelevant_lines += 1
                     continue
                 relevant_lines.append(line)
             line_records = {}
             adaptive_added = 0
-            yield f'Screening {len(relevant_lines)} relevant motion lines ({irrelevant_lines} proven irrelevant)'
+            yield (f'Screening {len(relevant_lines)} relevant motion lines ({irrelevant_lines} proven irrelevant, '
+                   f'{independent_lines} move no garment bone)')
             for number, line in enumerate(relevant_lines):
                 fractions = list(initial)
                 rows, views = {}, {}
@@ -2526,6 +2595,7 @@ def run_single(context, settings):
             equivalent_library = [rec for rec in records if rec['equivalent'] and not rec['core']]
             library_stats = {
                 'motion_lines': len(lines), 'lines_proven_irrelevant': irrelevant_lines,
+                'lines_weight_independent': independent_lines,
                 'lines_sampled': len(relevant_lines), 'movable_bones': len(movable),
                 'generated_poses': len(records) + irrelevant_lines * 2,
                 'sampled_poses': len(records), 'adaptive_samples': adaptive_added,

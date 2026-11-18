@@ -35,19 +35,29 @@ Blender's own brushes. ``freedom`` is the per-vertex share a brush may move
 import numpy as np
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from .assisted import (STEPS, Arap, cotan_edges, corner_frames, dijkstra, falloff, path_graph, path_lengths,
-                       refine_distances)
+from .assisted import (STEPS, Arap, add_welds, cotan_edges, corner_frames, dijkstra, falloff, path_graph,
+                       path_lengths, refine_distances)
 from .topology import connected_labels
 
 
 class Topology:
-    """Position-independent connectivity of one mesh (cache it per mesh)."""
+    """Position-independent connectivity of one mesh (cache it per mesh).
 
-    def __init__(self, count, triangles, edges=()):
+    ``welds`` (vertex pairs at the same spot on separate pieces, see
+    ``assisted.coincident_pairs``) join those pieces for distances, parts and
+    stiffness, so an unmerged seam or a double-sided copy is brushed as one
+    surface. ``islands`` keeps the plain mesh islands (no welds).
+    """
+
+    def __init__(self, count, triangles, edges=(), welds=()):
         self.count = int(count)
         self.triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
         self.loose = np.sort(np.asarray(edges, dtype=np.int64).reshape(-1, 2), axis=1)
-        self.a, self.b, self.shortcuts = path_graph(self.triangles, self.loose, self.count)
+        self.welds = np.sort(np.asarray(welds, dtype=np.int64).reshape(-1, 2), axis=1)
+        mesh_a, mesh_b, _ = path_graph(self.triangles, self.loose, self.count)
+        self.islands = connected_labels(np.stack((mesh_a, mesh_b), axis=1), self.count)
+        joined = np.concatenate((self.loose, self.welds)) if len(self.welds) else self.loose
+        self.a, self.b, self.shortcuts = path_graph(self.triangles, joined, self.count)
         # Dijkstra graph: mesh edges plus unfolded shortcuts across face pairs.
         a = np.concatenate((self.a, self.shortcuts[2]))
         b = np.concatenate((self.b, self.shortcuts[3]))
@@ -58,7 +68,7 @@ class Topology:
         self.edge_of = edge[order]
         self.col = col[order].tolist()
         self.starts = np.r_[0, np.cumsum(np.bincount(row, minlength=self.count))].tolist()
-        self.labels = connected_labels(np.stack((self.a, self.b), axis=1), self.count)
+        self.labels = connected_labels(np.stack((self.a, self.b), axis=1), self.count) if len(self.welds)             else self.islands
         self.triangle_list = self.triangles.tolist()
 
     def lengths(self, xyz):
@@ -83,7 +93,7 @@ class Topology:
 
     def stiffness(self, xyz, mask):
         triangles, loose = self.edges_touching(mask)
-        return cotan_edges(xyz, triangles, loose)
+        return add_welds(*cotan_edges(xyz, triangles, loose), self.welds, mask)
 
 
 class Surface:
@@ -336,6 +346,78 @@ def fit_to_body(topology, xyz, members, cloth_normals, body, clearance, mode, re
             move = np.where(reliable[:, None], move, average(move))
     move = .5 * move + .5 * average(move)
     return move, reliable
+
+
+class Layers:
+    """The garment layer under each vertex, toward the body (found once per vertex per stroke).
+
+    Straps, belts, pockets and other pieces lying on the garment are outer
+    layers: between them and the body lies another part of the same garment
+    (a different ``topology.labels`` part, so folds of one piece and welded
+    copies do not count). Fit to Body keeps such a vertex at its stroke-start
+    offset above that layer instead of snapping it to the body clearance,
+    which would push it through the fabric beneath. The layer must lie within
+    ``limit`` along the body normal and before the body itself.
+    """
+
+    def __init__(self, topology, surface, xyz, body, reach, limit):
+        self.labels, self.triangles = topology.labels, topology.triangles
+        self.tree, self.body, self.reach, self.limit = surface.tree, body, reach, limit
+        self.start = np.array(xyz, dtype=np.float64)
+        count = len(self.start)
+        self.known = np.zeros(count, dtype=bool)
+        self.layered = np.zeros(count, dtype=bool)
+        self.face = np.zeros(count, dtype=np.int64)
+        self.bary = np.zeros((count, 3))
+        self.offset = np.zeros(count)
+        self.normal = np.zeros((count, 3))
+
+    def lookup(self, members):
+        """Mask of ``members`` lying on another layer (computing new ones)."""
+        new = members[~self.known[members]]
+        if len(new):
+            self.known[new] = True
+            from .geometry import barycentric_rows
+            location, normal, ok = self.body.nearest(self.start[new], self.reach)
+            gap = np.einsum('ij,ij->i', self.start[new] - location, normal)
+            labels, triangles, cast = self.labels, self.triangles, self.tree.ray_cast
+            tiny = 1e-6 * max(self.limit, 1e-9)
+            for k in np.flatnonzero(ok & (gap > 0.)).tolist():
+                vertex = int(new[k])
+                inward = Vector(-normal[k])
+                origin = Vector(self.start[vertex])
+                travelled, remaining = 0., min(float(gap[k]), self.limit)
+                for _ in range(4):
+                    hit, _, face, distance = cast(origin + inward * tiny, inward, remaining)
+                    if hit is None:
+                        break
+                    travelled += distance + tiny
+                    if labels[triangles[face, 0]] != labels[vertex]:
+                        corners = triangles[face]
+                        self.layered[vertex] = True
+                        self.face[vertex] = face
+                        self.bary[vertex] = barycentric_rows(np.array(hit)[None], self.start[corners][None])[0]
+                        self.offset[vertex] = travelled
+                        self.normal[vertex] = normal[k]
+                        break
+                    origin, remaining = hit, remaining - distance - tiny
+                    if remaining <= 0.:
+                        break
+        return self.layered[members]
+
+    def follow(self, positions, vertices, amount, mode, thickness):
+        """Move layered ``vertices`` (in place) toward their offset above the current layer beneath."""
+        if not len(vertices):
+            return
+        corners = self.triangles[self.face[vertices]]
+        under = np.einsum('nk,nkj->nj', self.bary[vertices], positions[corners])
+        normal = self.normal[vertices]
+        want = np.einsum('ij,ij->i', under - positions[vertices], normal) + np.maximum(self.offset[vertices], thickness)
+        if mode == 'INWARD':
+            want = np.minimum(want, 0.)
+        elif mode in ('OUTWARD', 'RESOLVE'):
+            want = np.maximum(want, 0.)
+        positions[vertices] += normal * (want * amount)[:, None]
 
 
 # ------------------------------------------------------------------ Relax

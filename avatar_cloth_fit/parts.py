@@ -72,6 +72,94 @@ def classified_parts(obj, auto_hardware):
     return belts, hardware
 
 
+HOST_SAMPLES = 64
+
+
+def attachment_hosts(xyz, triangles, labels, islands, size=None, fallback=False):
+    """The one fabric part each accessory island is attached to.
+
+    Fabric is every triangle that touches no accessory; a part is a label of
+    ``labels``. Parts in contact compete (closest vertex within a quarter of
+    the reach of the overall closest contact; the reach is half the
+    accessory's size), so a long fitting belongs to the panel it touches.
+    Among them the host has the smallest mean distance from the accessory's
+    vertices plus distance from its center, each capped at the reach. The
+    fabric a buckle, ring or eyelet is threaded on passes through its middle,
+    so a buckle on a strap
+    belongs to the strap, not to the pants beneath it, even where vertices of
+    its back bar lie nearer the pants (binding vertex by vertex split such
+    buckles between strap and pants). Returns, per island, (host label, host fabric
+    triangles) or None when no fabric is within reach.
+    """
+    xyz = np.asarray(xyz, dtype=np.float64)
+    triangles = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    islands = [np.asarray(members, dtype=np.int64) for members in islands]
+    accessory = np.zeros(len(xyz), dtype=bool)
+    for members in islands:
+        accessory[members] = True
+    fabric = triangles[~np.any(accessory[triangles], axis=1)] if len(triangles) else triangles
+    if not len(fabric) or not islands:
+        return [None] * len(islands)
+    if size is None:
+        size = float(np.ptp(xyz, axis=0).max())
+    size = max(size, 1e-9)
+    fabric_label = np.asarray(labels)[fabric[:, 0]]
+    tree = BVHTree.FromPolygons(xyz.tolist(), fabric.tolist(), all_triangles=True)
+
+    def score(points, reach):
+        total, touched, closest = {}, {}, {}
+        for point in points.tolist():
+            nearest = {}
+            for _, _, face, distance in tree.find_nearest_range(Vector(point), reach):
+                part = int(fabric_label[face])
+                if distance < nearest.get(part, reach):
+                    nearest[part] = distance
+            for part, distance in nearest.items():
+                total[part] = total.get(part, 0.) + distance - reach
+                touched[part] = touched.get(part, 0) + 1
+                closest[part] = min(closest.get(part, reach), distance)
+        return total, touched, closest
+
+    result = []
+    for members in islands:
+        points = xyz[members]
+        reach = .5 * float(np.linalg.norm(np.ptp(points, axis=0))) + 1e-4 * size
+        sample = points
+        if len(points) > HOST_SAMPLES:
+            # Evenly spread samples: farthest-point order from the first vertex.
+            chosen = [0]
+            gap = np.linalg.norm(points - points[0], axis=1)
+            for _ in range(HOST_SAMPLES - 1):
+                chosen.append(int(np.argmax(gap)))
+                gap = np.minimum(gap, np.linalg.norm(points - points[chosen[-1]], axis=1))
+            sample = points[chosen]
+        total, touched, closest = score(sample, reach)
+        if not total and len(sample) < len(points):
+            total, touched, closest = score(points, reach)
+        if total:
+            # Only parts in contact compete: a long fitting touching one panel
+            # belongs to it, not to a panel its middle happens to lie over.
+            contact = min(closest.values()) + .25 * reach
+            center = score(points.mean(axis=0)[None], reach)[0]
+            count = max(touched.values())
+            # Mean capped distance plus the center's (capped) distance.
+            total = {part: value / count + center.get(part, 0.) for part, value in total.items()
+                     if closest[part] <= contact}
+        if not total and fallback:
+            nearest = min((tree.find_nearest(Vector(point)) for point in xyz[members].tolist()),
+                          key=lambda hit: hit[3] if hit[0] is not None else np.inf)
+            if nearest[0] is not None:
+                total[int(fabric_label[nearest[2]])], touched[int(fabric_label[nearest[2]])] = 0., 0
+        if not total:
+            result.append(None)
+            continue
+        # Uncovered samples count as reach (the subtracted baseline); ties
+        # prefer more covered samples, then the lower label (deterministic).
+        host = min(total, key=lambda part: (total[part], -touched[part], part))
+        result.append((host, fabric[fabric_label == host]))
+    return result
+
+
 def correct_rigid_shape(obj, correction, auto_hardware=True):
     """A rigid rest-fit correction is a shared translation, never a bend.
 
@@ -150,6 +238,8 @@ def constraints(obj, xyz, dense, names, protected_names,
     Exact custom/locked weights take priority. Uniform protected mixtures can
     share an attachment; varying protected assignments cannot. Shared blended
     weights follow the fabric contact, but linear skinning may squash hardware.
+    Hardware sits on one part (``attachment_hosts``); hardware welded into it
+    (sharing vertex positions with it) takes that part's weights point by point.
     Material names are only a hint; users can explicitly mark any linked part.
     Set smooth_belts=False to refresh hardware from refined fabric weights
     without applying another belt-smoothing pass or returning belt pins.
@@ -164,7 +254,7 @@ def constraints(obj, xyz, dense, names, protected_names,
     free = np.array([name not in protected_names for name in names])
     result = {}
     stats = {'belt_islands': 0, 'attached_hardware_islands': 0,
-             'blended_hardware_islands': 0, 'skipped_protected_hardware': 0,
+             'blended_hardware_islands': 0, 'embedded_hardware_islands': 0, 'skipped_protected_hardware': 0,
              'skipped_unattached_hardware': 0, 'skipped_belts': 0,
              'constrained_vertices': 0}
 
@@ -203,36 +293,56 @@ def constraints(obj, xyz, dense, names, protected_names,
         stats['belt_islands'] += 1
         stats['skipped_belts'] += int(skipped)
 
-    # Attach at the nearest actual contact, not the centroid of a hanging ring
-    # or elongated fitting, which can lie over a different moving fabric panel.
-    bvh = None
-    triangles = np.empty((0, 3), dtype=np.int32)
+    # Attach at the nearest actual contact with the part the hardware sits on
+    # (a buckle's strap, not the pants under the strap), not the centroid of a
+    # hanging ring or elongated fitting, which can lie over another panel.
+    hosts = []
     if hardware:
         obj.data.calc_loop_triangles()
-        excluded = np.zeros(len(xyz), dtype=bool)
-        for component in hardware:
-            excluded[component] = True
-        triangles = np.empty(len(obj.data.loop_triangles) * 3, dtype=np.int32)
-        obj.data.loop_triangles.foreach_get('vertices', triangles)
-        triangles = triangles.reshape(-1, 3)
-        triangles = triangles[~np.any(excluded[triangles], axis=1)]
-        if len(triangles):
-            bvh = BVHTree.FromPolygons(xyz.tolist(), triangles.tolist(), all_triangles=True)
+        all_triangles = np.empty(len(obj.data.loop_triangles) * 3, dtype=np.int64)
+        obj.data.loop_triangles.foreach_get('vertices', all_triangles)
+        labels = np.empty(len(xyz), dtype=np.int64)
+        for index, component in enumerate(islands(obj.data)):
+            labels[component] = index
+        hosts = attachment_hosts(xyz, all_triangles.reshape(-1, 3), labels, hardware, fallback=True)
+    trees = {}
+    weld = 1e-5 * max(float(np.ptp(xyz, axis=0).max()) if len(xyz) else 1., 1e-9)
     from .geometry import barycentric
-    for component in hardware:
+    for component, host in zip(hardware, hosts):
         protected_rows = protected[component]
         if np.any(protected_rows != protected_rows[0]):
             stats['skipped_protected_hardware'] += 1
             continue
         contact = None
-        if bvh:
+        hits = []
+        if host is not None:
+            triangles = host[1]
+            if host[0] not in trees:
+                trees[host[0]] = BVHTree.FromPolygons(xyz.tolist(), triangles.tolist(), all_triangles=True)
+            bvh = trees[host[0]]
             for index in component:
                 hit, _, face, distance = bvh.find_nearest(Vector(xyz[index]))
+                hits.append((hit, face, distance))
                 if hit is not None and (contact is None or (distance, int(index), face) < contact[:3]):
                     contact = (distance, int(index), face, hit)
         if contact is None:
             stats['skipped_unattached_hardware'] += 1
             continue
+        # Hardware welded into its fabric (eyelets, grommets, studs sharing
+        # vertices with the hole they sit in) follows that fabric point by
+        # point: a rigid row on bending fabric opens visible gaps at the weld.
+        welded = sum(1 for hit, _, distance in hits if hit is not None and distance <= weld)
+        if welded >= 3 and all(hit is not None for hit, _, _ in hits):
+            rows = [normalized_row(barycentric(np.array(hit), xyz[triangles[face]]) @ dense[triangles[face]], int(index))
+                    for (hit, face, _), index in zip(hits, component)]
+            if all(row is not None for row in rows):
+                for index, row in zip(component, rows):
+                    dense[index] = row
+                    result[int(index)] = row
+                stats['attached_hardware_islands'] += 1
+                stats['embedded_hardware_islands'] += 1
+                stats['blended_hardware_islands'] += int(any(np.count_nonzero(row > 1e-8) > 1 for row in rows))
+                continue
         tri = triangles[contact[2]]
         target = barycentric(np.array(contact[3]), xyz[tri]) @ dense[tri]
         # Preserve the contact's moving mixture rather than selecting one bone.

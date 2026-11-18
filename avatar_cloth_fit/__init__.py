@@ -112,6 +112,14 @@ class ACF_Settings(bpy.types.PropertyGroup):
     bone_weight_threshold: FloatProperty(name='Min bone weight', default=.01, min=0., max=.1, precision=3,
                                          description='A bone stays on the clothing armature when it carries at least this normalized weight on any vertex; '
                                                      'lighter bones merge into their nearest kept parent. Ancestors of kept bones always stay')
+    keep_asset_bones: BoolProperty(name='Keep clothing-only bones', default=True,
+                                   description='Copy weighted bones that exist only on the clothing\'s own armature (straps, '
+                                               'strings, PhysBone chains) onto the clothing armature, keeping their weights. '
+                                               'Off: their weights merge into the nearest matching avatar bone')
+    asset_armature: PointerProperty(name='Clothing bones from', type=bpy.types.Object,
+                                    poll=lambda self, obj: obj.type == 'ARMATURE',
+                                    description='The garment\'s original armature with its strap, string or PhysBone chains. '
+                                                'Empty: the armature currently deforming the clothing, if it is not the avatar\'s')
     # ------------------------------------------------------------ assisted fit
     assist_falloff: FloatProperty(name='Falloff radius', default=.05, min=0., soft_max=.5, subtype='DISTANCE', unit='LENGTH',
                                   description='How far the adjustment fades out along the garment surface beyond the selection. '
@@ -340,7 +348,8 @@ class ACF_OT_clothing_armature(bpy.types.Operator):
     bl_label = 'Create Clothing Armature'
     bl_description = ('Duplicate the avatar armature (or the one deforming the clothing), parent and deform the clothing '
                       '(and other selected meshes) with the copy, and delete bones they do not need, for separate export '
-                      'and VRCFury Armature Link. Before a fit, bones come from the body weights under the clothing. '
+                      'and VRCFury Armature Link. Weighted bones only the clothing\'s own armature has (straps, strings) '
+                      'are added. Before a fit, bones come from the body weights under the clothing. '
                       'Backs up each mesh; the avatar is unchanged')
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -358,6 +367,8 @@ class ACF_OT_clothing_armature(bpy.types.Operator):
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
         kept = f"Created {report['armature']}: kept {len(report['kept_bones'])} bones, removed {len(report['removed_bones'])}"
+        if report.get('grafted_bones'):
+            kept += f", added {len(report['grafted_bones'])} clothing-only bones"
         if report['bones_estimated_from_body_for']:
             s.status = kept + ', chosen from the body under the clothing. Now run Fit & Refine Weights'
         else:
@@ -1079,6 +1090,8 @@ class ACF_PT_export(_Panel, bpy.types.Panel):
         layout = self.layout
         layout.enabled = not s.running
         layout.prop(s, 'bone_weight_threshold')
+        layout.prop(s, 'keep_asset_bones')
+        layout.prop(s, 'asset_armature')
         layout.operator('acf.clothing_armature', icon='ARMATURE_DATA')
 
 

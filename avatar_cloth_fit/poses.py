@@ -511,11 +511,11 @@ def pose_specs(armature, include_secondary=True, forward_sign=1.0):
     ``motion`` maps each bone to its local rotation axis and signed angle in
     degrees, so ``core_line``/``line_sample`` can sample intermediate angles.
 
-    The combined suite has at most fourteen poses: arm lowering/reaching/raising,
-    elbow bends, two stride directions, a side step, squat, torso bend/twist,
+    The combined suite has at most fifteen poses: arm lowering/reaching/raising,
+    elbow bends, two stride directions, a side step, legs together, squat, torso bend/twist,
     and a crouch/reach combination. Pose angles range from about 20 to 65
-    degrees to expose meaningful deformation. Up to eighteen isolated probes
-    then move one joint at a time (elbows, knees, hip flexion, shoulder lower
+    degrees to expose meaningful deformation. Up to twenty isolated probes
+    then move one joint at a time (elbows, knees, hip flexion and adduction, shoulder lower
     and forward raise, spine, neck); elbows, knees and hips get an
     intermediate angle besides a deep, sitting-like bend, so transition
     artifacts are attributed to a single joint and sampled where linear
@@ -566,6 +566,9 @@ def pose_specs(armature, include_secondary=True, forward_sign=1.0):
         ("upper_leg.L", (1, 0, 0), 22, 1),
     ])
     add_pose("side_step", bilateral("upper_leg", (0, 1, 0), 24, -1, 1))
+    # Legs pressed together: the inner thighs of the garment meet the other
+    # leg (and each other), which neither strides nor squats show.
+    add_pose("legs_together", bilateral("upper_leg", (0, 1, 0), 12, 1, -1))
     add_pose("squat", [
         ("upper_leg.L", (1, 0, 0), 42, -1), ("upper_leg.R", (1, 0, 0), 42, -1),
         ("lower_leg.L", (1, 0, 0), 58, 1), ("lower_leg.R", (1, 0, 0), 58, 1),
@@ -591,6 +594,7 @@ def pose_specs(armature, include_secondary=True, forward_sign=1.0):
         add_pose("isolated_knee." + side, [(knee, (1, 0, 0), 100, 1)])
         add_pose("isolated_hip_flex_half." + side, [("upper_leg." + side, (1, 0, 0), 45, -1)])
         add_pose("isolated_hip_flex." + side, [("upper_leg." + side, (1, 0, 0), 90, -1)])
+        add_pose("isolated_hip_adduct." + side, [("upper_leg." + side, (0, 1, 0), 20, 1 if side == "L" else -1)])
         shoulder = "upper_arm." + side
         add_pose("isolated_shoulder_lower_half." + side, [(shoulder, (0, 1, 0), 28, -arm_sign)])
         add_pose("isolated_shoulder_forward." + side, [(shoulder, (0, 0, 1), 45, arm_sign)],

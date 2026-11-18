@@ -175,6 +175,7 @@ class Grab:
 
     REACH = 3.  # elastic influence ends this many radii away (along the surface)
     CORE = 1.5  # shape preservation is solved within this many radii
+    SHORT = 4.  # short edges count up to this many times stiffer (see below)
 
     def __init__(self, topology, xyz, hits, radius, freedom, stiffness, connected=True):
         self.xyz = np.asarray(xyz, dtype=np.float64)
@@ -203,6 +204,11 @@ class Grab:
         self.solver = None
         if stiffness > 0. and self.free.any():
             a, b, w = topology.stiffness(self.xyz, self.free)
+            # ARAP weighs absolute edge errors, so short edges among long ones
+            # (thin seam strips, ledges, hems) would take most of the stretch
+            # relative to their length; weigh them toward relative error.
+            length = np.linalg.norm(self.xyz[a] - self.xyz[b], axis=1)
+            w = w * np.clip((np.median(length) / np.maximum(length, 1e-12)) ** 2, 1., self.SHORT)
             degree = np.bincount(a, w, len(xyz)) + np.bincount(b, w, len(xyz))
             # Every free vertex is pulled toward its elastic target; higher
             # stiffness lets the as-rigid-as-possible term dominate, but never

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Smart Grab no longer over-stretches short edges.** Shape preservation weighed every edge's absolute length error, so the thin strips at seam steps, ledges and hems (edges a few mm long among 2–3 cm ones) took most of the stretch relative to their length. Short edges now count up to 4× stiffer. Supplied tech pants, 6 cm brush, 3 cm pull, shape preservation 0.6: worst edge stretch 51.9 % → 35.2 % (plain elastic pull: 37.3 %), RMS strain 0.0756 → 0.0750; the other supplied garments stay below the elastic pull (Bruce Pants 31.0 → 30.5 %, hoodie 20.2 → 20.7 %, fishnet 21.5 → 21.4 %).
+
 ## 1.8.4
 
 - **Detect metal hardware** ignores materials the garment's main piece also uses. Imports often give every material Metallic 1, which made every strap and patch rigid "hardware": brushes moved them as stiff pieces that stayed straight and slid off the fabric, and the weight fit gave them shared rigid weights (supplied tech pants: 137 → 112 detected pieces, all 0.7–5 cm buckles and rings; the 25 straps and patches now bend with the fabric, following it within about 3 mm on a 15 cm pull).

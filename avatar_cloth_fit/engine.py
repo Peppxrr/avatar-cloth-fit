@@ -659,9 +659,25 @@ def apply_part_weights(context, settings):
         xyz, _, _ = mesh_arrays(clothing)
         body_xyz, _, _ = mesh_arrays(body)
         height = max(float(np.ptp(body_xyz, axis=0).max()), 1e-6)
+        hanging = {}
+        if settings.preserve_clothing_bones:
+            exclusive = {i for i, name in enumerate(names) if name not in supported}
+            if exclusive:
+                hanging, stats_pieces = parts.hanging_pieces(clothing, names, parts.chain_anchors(rig, names, exclusive))
+                locked = {g.index for g in clothing.vertex_groups if g.lock_weight and g.name in names
+                          and names.index(g.name) not in exclusive}
+                hanging = {i: row for i, row in hanging.items()
+                           if not any(a.group in locked and a.weight > 0. for a in clothing.data.vertices[i].groups)}
         rows, stats = parts.constraints(clothing, xyz, dense, names, protected,
                                        settings.attach_hardware, settings.influence_limit,
-                                       height * settings.strap_smoothing / 100)
+                                       height * settings.strap_smoothing / 100, hanging=hanging)
+        if hanging:
+            stats['hanging_pieces'] = stats_pieces
+            for index, row in hanging.items():
+                dense_row = np.zeros(len(names))
+                for bone, value in row.items():
+                    dense_row[bone] = value
+                rows[index] = dense_row
         if not rows:
             raise ValueError('No editable marked parts or metal islands found')
         indices = list(rows)
@@ -1504,6 +1520,21 @@ def run_single(context, settings):
                 locks.append(existing_locks)
                 if i % 512 == 0:
                     yield f'Matching clothing to body: {i}/{count}'
+            # Pieces hanging from clothing-only chains (PhysBone straps,
+            # strings, charms) keep their chain weights plus the bone the
+            # chain hangs from; body weights would drag them with the legs.
+            hanging, hanging_pieces = {}, 0
+            if settings.preserve_clothing_bones:
+                exclusive = set(preserved_groups.values()) - body_bones
+                if exclusive:
+                    anchors = parts.chain_anchors(clothing_rig, names, exclusive)
+                    hanging, hanging_pieces = parts.hanging_pieces(clothing, names, anchors)
+                    # A locked avatar-bone weight is the user's choice: it wins.
+                    hanging = {i: row for i, row in hanging.items() if all(b in exclusive for b in locks[i])}
+                    for i, row in hanging.items():
+                        if len(row) > 11:
+                            raise ValueError('More than 11 protected influences at a vertex exceed the sparse candidate budget')
+                        locks[i] = row
             valid = np.isfinite(alt_score)
             rows_index = np.arange(count)
 
@@ -1622,7 +1653,8 @@ def run_single(context, settings):
             order = np.argsort(-ranking, axis=1, kind='stable')[:, :12]
             for i in range(count):
                 existing_locks = locks[i]
-                free = [int(columns[k]) for k in order[i] if ranking[i, k] > 1e-12][:12 - len(existing_locks)]
+                free = [int(columns[k]) for k in order[i]
+                        if ranking[i, k] > 1e-12 and int(columns[k]) not in existing_locks][:12 - len(existing_locks)]
                 chosen_bones = list(existing_locks) + free
                 if not chosen_bones:
                     raise ValueError('All candidate deform groups are locked with zero weights')
@@ -1721,8 +1753,10 @@ def run_single(context, settings):
                 np.add.at(dense, (vertex_ids, candidates[:, k]), weights[:, k])
             part_rows, part_stats = parts.constraints(clothing, xyz, dense, names, preserved_names,
                                                      settings.attach_hardware, settings.influence_limit,
-                                                     height * settings.strap_smoothing / 100)
+                                                     height * settings.strap_smoothing / 100, hanging=hanging)
             parts.pin_sparse(part_rows, candidates, weights, fixed, fixed_values)
+            part_stats['hanging_pieces'] = hanging_pieces
+            part_stats['hanging_vertices'] = len(hanging)
             if part_stats['skipped_protected_hardware']:
                 warnings.append(f"{part_stats['skipped_protected_hardware']} hardware islands retain varying protected weights or have no compatible free fabric influence; those assignments were retained.")
             if part_stats['skipped_unattached_hardware']:
@@ -1747,7 +1781,7 @@ def run_single(context, settings):
                     np.add.at(dense, (vertex_ids, candidates[:, k]), weights[:, k])
                 rows, stats = parts.constraints(clothing, xyz, dense, names, preserved_names,
                                                settings.attach_hardware, settings.influence_limit,
-                                               smooth_belts=False)
+                                               smooth_belts=False, hanging=hanging)
                 parts.pin_sparse(rows, candidates, weights, fixed, fixed_values)
                 for key in ('attached_hardware_islands', 'blended_hardware_islands', 'embedded_hardware_islands',
                             'skipped_protected_hardware', 'skipped_unattached_hardware'):

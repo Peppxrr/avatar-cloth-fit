@@ -232,7 +232,7 @@ def mark(obj, selected, role):
 
 def constraints(obj, xyz, dense, names, protected_names,
                 auto_hardware=True, influence_limit=4, strap_radius=.01, *,
-                smooth_belts=True):
+                smooth_belts=True, hanging=()):
     """Smooth marked flexible belts; give hardware a shared fabric anchor.
 
     Exact custom/locked weights take priority. Uniform protected mixtures can
@@ -243,8 +243,15 @@ def constraints(obj, xyz, dense, names, protected_names,
     Material names are only a hint; users can explicitly mark any linked part.
     Set smooth_belts=False to refresh hardware from refined fabric weights
     without applying another belt-smoothing pass or returning belt pins.
+    Parts with a ``hanging`` vertex (``hanging_pieces``) keep their chain
+    weights and are left out.
     """
     belts, hardware = classified_parts(obj, auto_hardware)
+    if len(hanging):
+        held = np.zeros(len(xyz), dtype=bool)
+        held[np.fromiter(hanging, dtype=np.int64)] = True
+        belts = [c for c in belts if not held[c].any()]
+        hardware = [c for c in hardware if not held[c].any()]
     protected = np.zeros_like(dense)
     group_to_bone = {g.index: names.index(g.name) for g in obj.vertex_groups if g.name in protected_names and g.name in names}
     for vertex in obj.data.vertices:
@@ -359,6 +366,85 @@ def constraints(obj, xyz, dense, names, protected_names,
         stats['blended_hardware_islands'] += int(np.count_nonzero(row > 1e-8) > 1)
     stats['constrained_vertices'] = len(result)
     return result, stats
+
+
+HANGING_SHARE = .25
+
+
+def hanging_pieces(obj, names, anchors, label_islands=None):
+    """Pieces that hang from clothing-only bones: PhysBone chains, straps, strings.
+
+    ``anchors`` maps each clothing-only bone (index into ``names``) to the
+    deform bone its chain hangs from (the nearest ancestor outside the
+    clothing-only chains), or None. A piece is a connected island other than
+    the largest one with at least ``HANGING_SHARE`` of its weight on
+    clothing-only bones. Its chains move it (VRChat PhysBones swing it from
+    its anchor), so body weights would only drag it along with the legs: each
+    vertex keeps its clothing-only weights and the rest goes to its chain's
+    anchor; vertices without chain weights take the piece's anchor (its
+    weight-majority one). The rows depend only on the chain weights, so
+    fitting again gives the same result. Returns ({vertex: {bone: weight}},
+    piece count).
+    """
+    count = len(obj.data.vertices)
+    chain = np.zeros((count, len(names)))
+    index_of = {g.index: names.index(g.name) for g in obj.vertex_groups
+                if g.name in names and names.index(g.name) in anchors}
+    total = np.zeros(count)
+    for vertex in obj.data.vertices:
+        for assignment in vertex.groups:
+            if assignment.weight > 0. and obj.vertex_groups[assignment.group].name in names:
+                total[vertex.index] += assignment.weight
+                bone = index_of.get(assignment.group)
+                if bone is not None:
+                    chain[vertex.index, bone] = assignment.weight
+    pieces = label_islands if label_islands is not None else islands(obj.data)
+    if len(pieces) < 2 or not chain.any():
+        return {}, 0
+    largest = max(range(len(pieces)), key=lambda k: (len(pieces[k]), -k))
+    rows, found = {}, 0
+    for number, members in enumerate(pieces):
+        members = np.asarray(members)
+        if number == largest:
+            continue
+        share = chain[members].sum()
+        if share <= 0. or share < HANGING_SHARE * total[members].sum():
+            continue
+        votes = {}
+        for index in members.tolist():
+            for bone in np.flatnonzero(chain[index] > 0.).tolist():
+                anchor = anchors.get(bone)
+                if anchor is not None:
+                    votes[anchor] = votes.get(anchor, 0.) + chain[index, bone]
+        if not votes:
+            continue
+        piece_anchor = min(votes, key=lambda bone: (-votes[bone], bone))
+        for index in members.tolist():
+            own = chain[index]
+            mass = own.sum()
+            if mass > 1.:
+                own, mass = own / mass, 1.
+            row = {int(bone): float(own[bone]) for bone in np.flatnonzero(own > 0.)}
+            if 1. - mass > 1e-6:
+                strongest = max(row, key=lambda bone: (row[bone], -bone)) if row else None
+                anchor = anchors.get(strongest) if strongest is not None else None
+                anchor = piece_anchor if anchor is None else anchor
+                row[anchor] = row.get(anchor, 0.) + 1. - mass
+            rows[int(index)] = row
+        found += 1
+    return rows, found
+
+
+def chain_anchors(rig, names, exclusive):
+    """Clothing-only bone index -> index of the deform bone its chain hangs
+    from (nearest ancestor in ``names`` outside ``exclusive``), or None."""
+    result = {}
+    for bone in exclusive:
+        parent = rig.data.bones[names[bone]].parent
+        while parent is not None and (parent.name not in names or names.index(parent.name) in exclusive):
+            parent = parent.parent
+        result[bone] = names.index(parent.name) if parent is not None else None
+    return result
 
 
 def pin_sparse(rows, candidates, weights, fixed, fixed_values):

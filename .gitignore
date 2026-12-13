@@ -15,7 +15,7 @@
 !/avatar_cloth_fit/LICENSE
 !/dist/
 /dist/*
-!/dist/avatar_cloth_fit-1.8.4.zip
+!/dist/avatar_cloth_fit-1.9.1.zip
 
 __pycache__/
 *.py[cod]

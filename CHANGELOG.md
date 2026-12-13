@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 1.9.1
+
+- **Pieces hanging from clothing-only bones keep their chain weights.** A separate piece (chain, strap, string, charm) with at least a quarter of its weight on clothing-only bones keeps those weights in Fit & refine, and the rest goes to the bone its chain hangs from (e.g. Hips for a front chain, the thigh for a thigh strap). It gets no body weights, no hardware attachment and no refinement. Before, the share not on the chain was filled from the body, so a chain in front of the crotch took thigh and shin weights and swung with the legs instead of hanging for its PhysBones. A second fit gives the same rows, a locked avatar group still wins, and the part repair writes the same rows. Supplied tech pants: 52 chain, strap and buckle pieces (1,483 vertices); the front chains no longer move when the legs bend. Report: `hanging_pieces`, `hanging_vertices`. New `tests/hanging_pieces_regression.py`.
+
+## 1.9.0
 
 - **Hardware follows the piece it is on.** Each buckle, ring or eyelet now belongs to one fabric piece: the one it is threaded on or sits on, judged by distance from its middle as well as from its vertices. Before, every hardware vertex attached to whatever fabric was nearest, so a buckle on a strap was split between the strap and the pants under it. Brushing the pants with Topology on moved buckles that sit on straps, and brushing a strap left its buckles behind (supplied tech pants: strap and drawstring hardware now follows its strap or string). The weight fit takes hardware weights from that same piece.
 - **Hardware welded into fabric** (eyelets and grommets sharing vertex positions with the hole they sit in) takes the fabric's weights point by point instead of one rigid row, so it no longer opens gaps on a bending belt. On the supplied tech pants, the gaps over 3 mm that open between touching pieces across the pose set dropped from 1,557 to 657, with no more body clipping and fewer stacked-layer gaps (610 → 541).

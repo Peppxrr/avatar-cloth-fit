@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "avatar_cloth_fit"
-version = "1.8.4"
+version = "1.9.1"
 name = "Avatar Cloth Fit"
 tagline = "Sculpt clothing onto avatars and fit their weights"
 maintainer = "Pepper (Peppxrr)"

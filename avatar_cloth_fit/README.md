@@ -8,7 +8,7 @@ Region, pose-guided weight refinement, and clothing armature creation.
 
 ## Install
 
-Download `avatar_cloth_fit-1.8.4.zip` from the
+Download `avatar_cloth_fit-1.9.1.zip` from the
 [latest release](https://github.com/Peppxrr/avatar-cloth-fit/releases/latest).
 In Blender, open **Edit → Preferences → Get Extensions → menu → Install from Disk**
 and select the ZIP without extracting it. Open **3D Viewport → N → Cloth Fit**.

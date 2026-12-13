@@ -12,7 +12,8 @@ Made for avatar workflows such as VRChat and VRM.
 - **Work with separate clothing pieces**, belts, straps, and rigid hardware.
 - **Keep edits recoverable** with a separate shape key for Assisted Fit,
   backups, and restore controls.
-- **Create a clothing armature** for exporting clothing separately.
+- **Create a clothing armature** for exporting clothing separately, keeping
+  clothing-only bones such as strap and string PhysBone chains.
 
 Runs locally inside Blender. No external services or extra Python packages.
 
@@ -20,7 +21,7 @@ Runs locally inside Blender. No external services or extra Python packages.
 
 Requires **Blender 5.0 or newer**. Release checks use Blender 5.0.1.
 
-1. Download **`avatar_cloth_fit-1.8.4.zip`** from the
+1. Download **`avatar_cloth_fit-1.9.1.zip`** from the
    [latest release](https://github.com/Peppxrr/avatar-cloth-fit/releases/latest).
 2. In Blender, open **Edit → Preferences → Get Extensions**, open the menu
    at the top right, and choose **Install from Disk**. Select the ZIP as-is.

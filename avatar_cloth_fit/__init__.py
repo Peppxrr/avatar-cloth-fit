@@ -444,8 +444,10 @@ class ACF_OT_apply_parts(bpy.types.Operator):
         s = context.scene.acf_settings
         try:
             stats = engine.apply_part_weights(context, s)
-            s.status = (f"Updated {stats['belt_islands']} belts and {stats['attached_hardware_islands']} hardware attachments; "
-                        f"{stats['skipped_protected_hardware']} protected and {stats['skipped_unattached_hardware']} unattached "
+            hanging = (f", {stats['hanging_pieces']} pieces hanging from clothing-only bones"
+                       if stats.get('hanging_pieces') else '')
+            s.status = (f"Updated {stats['belt_islands']} belts and {stats['attached_hardware_islands']} hardware attachments"
+                        f"{hanging}; {stats['skipped_protected_hardware']} protected and {stats['skipped_unattached_hardware']} unattached "
                         'parts kept. Rerun Fit & Refine to check clipping.')
             self.report({'INFO'}, s.status)
             return {'FINISHED'}

@@ -337,7 +337,7 @@ Distances in percent are relative to the avatar's largest dimension
 | **Collision strength** (Advanced) | 1.5 | How hard refinement pushes clipping clothing out versus keeping weights smooth. | 2–3 for stubborn clipping; 1 if refinement makes weights noisy. |
 | **Search range** (Advanced) | 8% | Distance within which body collisions are measured; farther vertices are reported as distant. | 12–20% for long skirts, capes or very loose garments. |
 | **Reverse pose facing** (Advanced) | Off | Flips generic forward/back pose directions. | On if test poses bend the wrong way (rig faces +Y). |
-| **Preserve clothing-only bones** (Advanced) | On | Keeps existing weights on deform bones the body does not use (skirt, cape, strap chains). | Off to let the body's weights replace them. |
+| **Preserve clothing-only bones** (Advanced) | On | Keeps existing weights on deform bones the body does not use (skirt, cape, strap chains). A separate piece with at least a quarter of its weight on such chains (a hanging chain, strap or charm) keeps its chain weights, and the rest goes to the bone the chain hangs from, so legs never drag it. | Off to let the body's weights replace them. |
 
 ### Improving a result
 
